@@ -1,5 +1,6 @@
 import argparse
 import json
+from pathlib import Path
 import re
 from time import monotonic
 from urllib.parse import unquote, urlsplit
@@ -267,6 +268,67 @@ def track(tracking_number, channel=None):
                         "cause": "site_overlay", "track_clicked": track_clicked}
             error.tracking_stage = stage
             raise
+        finally:
+            browser.close()
+
+
+def is_pod_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme == "https" and url.netloc == "webpod.dhl.com"
+                and url.path == "/webPOD/DHLePODRequest" and bool(url.query))
+    except ValueError:
+        return False
+
+
+def download_unsigned_pod(pod_url, tracking_number):
+    max_bytes = 5 * 1024 * 1024
+    with sync_playwright() as playwright:
+        browser = playwright.firefox.launch()
+        try:
+            context = browser.new_context(locale="zh-TW", accept_downloads=True)
+            page = context.new_page()
+            downloads, responses = [], []
+
+            def observe_response(response):
+                if (urlsplit(response.url).hostname == "webpod.dhl.com"
+                        and "application/pdf" in response.headers.get("content-type", "")
+                        and response.ok):
+                    responses.append(response)
+
+            context.on("response", observe_response)
+            page.on("download", lambda item: downloads.append(item))
+            context.on("page", lambda opened: opened.on("download", lambda item: downloads.append(item)))
+            page.goto(pod_url, wait_until="domcontentloaded", timeout=25_000)
+            if not is_pod_url(page.url) or not re.search(
+                rf"(?<!\d){re.escape(tracking_number)}(?!\d)", page.locator("body").inner_text()
+            ):
+                return None
+            page.get_by_role("link", name=re.compile("無需簽名|without signature", re.I)).click(timeout=8_000)
+            menu = page.locator('[id="frmWebPOD:validationTable:0:validationType1"]')
+            menu.locator(".ui-selectonemenu-trigger").click(timeout=8_000)
+            page.get_by_role("option", name=re.compile("沒有簽名|No Signature", re.I)).click(timeout=8_000)
+            page.locator('[id="frmWebPOD:agreementCheckBox"]').check(timeout=10_000)
+            page.locator('[id="frmWebPOD:submit"]').click(timeout=10_000)
+
+            deadline = monotonic() + 35
+            while not downloads and not responses and monotonic() < deadline:
+                page.wait_for_timeout(500)
+            if downloads:
+                with Path(downloads[0].path()).open("rb") as file:
+                    data = file.read(max_bytes + 1)
+            elif responses:
+                size = responses[0].headers.get("content-length", "")
+                if size.isdigit() and int(size) > max_bytes:
+                    return None
+                data = responses[0].body()
+            else:
+                return None
+            if len(data) <= max_bytes and data.startswith(b"%PDF-") and b"%%EOF" in data[-2048:]:
+                return data
+            return None
         finally:
             browser.close()
 

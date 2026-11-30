@@ -28,3 +28,21 @@ HTTP 401 indicates a token mismatch, 400 indicates invalid input, 429 means anot
 ## Local browser test
 
 Install Python Playwright 1.58.0 and run `python -m playwright install firefox`. Then run `python dhl_tracking.py 6093812465`. To use a locally installed Edge instead, add `--channel msedge`.
+
+
+## Unsigned Proof of Delivery PDF
+
+After a successful tracking lookup, find the DHL WebPOD URL in `tabs.shipment_details.links`.
+Review the DHL electronic Proof of Delivery terms. After explicit approval for the shipment, call
+`POST /pod` with the same Authorization and Content-Type headers:
+
+```json
+{
+  "tracking_number": "YOUR_10_DIGIT_WAYBILL",
+  "pod_url": "https://webpod.dhl.com/webPOD/DHLePODRequest?...",
+  "accept_unsigned_pod_terms": true
+}
+```
+
+HTTP 200 returns raw PDF bytes. In Power Automate, use the HTTP action's Body as file content.
+The endpoint does not request a recipient signature or send email.
