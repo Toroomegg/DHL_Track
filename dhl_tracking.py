@@ -1,6 +1,7 @@
 import argparse
 import json
 import re
+from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout, sync_playwright
@@ -125,6 +126,38 @@ def submit_tracking(page, tracking_number):
     }
 
 
+def dom_state(page, overlay):
+    buttons = page.get_by_role(
+        "button", name=re.compile(r"^(追蹤|Track)$", re.I)
+    ).filter(visible=True)
+    return {
+        "visible_tabs": page.get_by_role("tab").filter(visible=True).count(),
+        "visible_panels": page.get_by_role("tabpanel").filter(visible=True).count(),
+        "track_enabled": buttons.first.is_enabled() if buttons.count() else None,
+        "site_overlay": overlay.is_visible(),
+    }
+
+
+def trace_tracking_result(page, details_tab, overlay, network_snapshot, started, trace):
+    deadline = monotonic() + 46
+    while True:
+        snapshot = network_snapshot()
+        trace.append({
+            "seconds": round(monotonic() - started, 1),
+            **dom_state(page, overlay),
+            "waybill_statuses": [entry["result"] for entry in snapshot["waybill_responses"]],
+        })
+        if details_tab.is_visible():
+            return
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise BrowserTimeout("DHL tracking tabs did not appear within 46 seconds")
+        try:
+            details_tab.wait_for(timeout=max(1, int(min(2, remaining) * 1000)))
+        except BrowserTimeout:
+            pass
+
+
 def track(tracking_number, channel=None):
     with sync_playwright() as playwright:
         browser = (
@@ -161,12 +194,14 @@ def track(tracking_number, channel=None):
             stage = "submit_tracking"
             details_tab = page.get_by_role("tab", name=DETAILS_TAB).filter(visible=True).first
             network_snapshot = observe_dhl_requests(page, tracking_number)
+            started = monotonic()
+            trace = [{"stage": "before_submit", **dom_state(page, overlay)}]
             submission = submit_tracking(page, tracking_number)
             track_clicked = True
 
             stage = "wait_for_tracking_result"
             try:
-                details_tab.wait_for(timeout=22_000)
+                trace_tracking_result(page, details_tab, overlay, network_snapshot, started, trace)
             except BrowserTimeout:
                 main = page.get_by_role("main")
                 visible = main.inner_text() if main.count() else page.locator("body").inner_text()
@@ -181,6 +216,7 @@ def track(tracking_number, channel=None):
                     "stage": stage,
                     "track_clicked": track_clicked,
                     "submission": submission,
+                    "trace": trace,
                     "dhl_network": network_snapshot(),
                     "visible_tabs": page.get_by_role("tab").filter(visible=True).count(),
                     "site_overlay_visible": overlay.is_visible(),
@@ -213,6 +249,7 @@ def track(tracking_number, channel=None):
                 "status": status,
                 "track_clicked": track_clicked,
                 "submission": submission,
+                "trace": trace,
                 "shipment_summary": re.split(r"\n(?:貨物詳情|Shipment Details)", summary, maxsplit=1)[0].strip(),
                 "shipment_details": details["text"],
                 "timeline": timeline_details["text"],
