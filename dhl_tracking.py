@@ -1,7 +1,7 @@
 import argparse
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout, sync_playwright
 
@@ -34,9 +34,11 @@ def read_tab_panel(page, tab):
     }""")
 
 
-def observe_dhl_requests(page):
+def observe_dhl_requests(page, tracking_number):
     calls = {}
     tracked = {}
+    waybill_calls = set()
+    exact_waybill = re.compile(rf"(?<!\d){re.escape(tracking_number)}(?!\d)")
     preconditions = []
 
     def on_request(request):
@@ -46,6 +48,8 @@ def observe_dhl_requests(page):
                 and (host == "dhl.com" or host.endswith(".dhl.com"))
                 and len(calls) < 50):
             calls[request] = "pending"
+            if exact_waybill.search(unquote(request.url)) or exact_waybill.search(unquote(request.post_data or "")):
+                waybill_calls.add(request)
             if re.search(r"track|shipment", url.path, re.I):
                 tracked[request] = request.method
 
@@ -57,6 +61,8 @@ def observe_dhl_requests(page):
                 preconditions.append({
                     "host": url.hostname,
                     "tracking_path": response.request in tracked,
+                    "contains_waybill": response.request in waybill_calls,
+                    "challenge_header": response.headers.get("cf-mitigated") == "challenge",
                     "security_path": bool(re.search(r"security|challenge|captcha|akam", url.path, re.I)),
                     "content_type": response.headers.get("content-type", "").split(";", 1)[0],
                 })
@@ -80,6 +86,10 @@ def observe_dhl_requests(page):
             "observed_requests": len(calls),
             "results": counts,
             "preconditions": preconditions,
+            "waybill_responses": [
+                {"host": urlsplit(request.url).hostname, "method": request.method, "result": result}
+                for request, result in calls.items() if request in waybill_calls
+            ],
             "tracking_path_responses": [
                 {"method": method, "result": calls[request]}
                 for request, method in tracked.items()
@@ -132,7 +142,7 @@ def track(tracking_number, channel=None):
             overlay.wait_for(state="hidden", timeout=8_000)
             stage = "submit_tracking"
             details_tab = page.get_by_role("tab", name=DETAILS_TAB).filter(visible=True).first
-            network_snapshot = observe_dhl_requests(page)
+            network_snapshot = observe_dhl_requests(page, tracking_number)
             submit_tracking(page, tracking_number)
             track_clicked = True
 
