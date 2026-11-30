@@ -100,15 +100,29 @@ def observe_dhl_requests(page, tracking_number):
 
 
 def submit_tracking(page, tracking_number):
-    field = page.get_by_role(
+    tracking_form = page.locator('[id^="duil320-dhl-action-bar-"][id$="-container"]').filter(
+        has=page.get_by_role(
+            "textbox", name=re.compile(r"輸入您的追蹤碼|Enter your tracking", re.I)
+        ).filter(visible=True)
+    ).first
+    field = tracking_form.get_by_role(
         "textbox", name=re.compile(r"輸入您的追蹤碼|Enter your tracking", re.I)
-    ).filter(visible=True).first
-    field.fill(tracking_number, timeout=12_000)
-    button = page.get_by_role(
+    ).filter(visible=True)
+    button = tracking_form.get_by_role(
         "button", name=re.compile(r"^(追蹤|Track)$", re.I)
-    ).filter(visible=True).first
-    # Playwright waits until the site's input validation enables the button.
+    ).filter(visible=True)
+    field.fill(tracking_number, timeout=12_000)
+    field_id = field.get_attribute("id")
+    button_id = button.get_attribute("id")
+    value_matches = field.input_value() == tracking_number
+    if not value_matches:
+        raise BrowserError("The DHL tracking field did not retain the submitted value")
     button.click(timeout=12_000)
+    return {
+        "input_id": field_id,
+        "button_id": button_id,
+        "value_matches_before_click": value_matches,
+    }
 
 
 def track(tracking_number, channel=None):
@@ -127,7 +141,11 @@ def track(tracking_number, channel=None):
 
             def dismiss_cookies(button):
                 if not overlay.is_visible():
-                    button.click(timeout=4_000)
+                    try:
+                        button.click(timeout=4_000)
+                    except BrowserTimeout:
+                        # The banner can disappear while the results are mounting.
+                        pass
 
             page.add_locator_handler(cookies, dismiss_cookies, times=2, no_wait_after=True)
             page.set_default_timeout(8_000)
@@ -143,7 +161,7 @@ def track(tracking_number, channel=None):
             stage = "submit_tracking"
             details_tab = page.get_by_role("tab", name=DETAILS_TAB).filter(visible=True).first
             network_snapshot = observe_dhl_requests(page, tracking_number)
-            submit_tracking(page, tracking_number)
+            submission = submit_tracking(page, tracking_number)
             track_clicked = True
 
             stage = "wait_for_tracking_result"
@@ -162,6 +180,7 @@ def track(tracking_number, channel=None):
                     "outcome": "tracking_result_unavailable",
                     "stage": stage,
                     "track_clicked": track_clicked,
+                    "submission": submission,
                     "dhl_network": network_snapshot(),
                     "visible_tabs": page.get_by_role("tab").filter(visible=True).count(),
                     "site_overlay_visible": overlay.is_visible(),
@@ -193,6 +212,7 @@ def track(tracking_number, channel=None):
                 "tracking_number": tracking_number,
                 "status": status,
                 "track_clicked": track_clicked,
+                "submission": submission,
                 "shipment_summary": re.split(r"\n(?:貨物詳情|Shipment Details)", summary, maxsplit=1)[0].strip(),
                 "shipment_details": details["text"],
                 "timeline": timeline_details["text"],
